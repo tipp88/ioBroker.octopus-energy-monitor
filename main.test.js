@@ -115,6 +115,97 @@ describe('Independent provider operation', () => {
 		}
 	});
 
+	it('polls both providers while history starts late and recovers after a lost write acknowledgement', async () => {
+		const { a, states, calls } = fixture(true, true);
+		const timers = [];
+		const registrations = [];
+		const stored = new Map();
+		let online = false;
+		let loseReply = true;
+		a.setTimeout = (callback, delay) => timers.push({ callback, delay });
+		const fetch = a.fetchOctopus;
+		a.fetchOctopus = async (start) => ({
+			...await fetch(),
+			rawIntervals: [{ ts: +start, val: 0 }, { ts: +start + 900000, val: 2 }],
+		});
+		a.sendToAsync = async (target, command, payload, options) => {
+			expect(target).to.equal('influxdb.0');
+			expect(options.timeout).to.be.within(1, 30000);
+			if (command === 'enableHistory') {
+				registrations.push(payload.id);
+				if (!online && payload.id.includes('.octopus.')) throw new Error('Timeout exceeded');
+				return { success: online };
+			}
+			expect(online).to.equal(true);
+			if (command === 'getHistory') {
+				return { result: [...(stored.get(payload.id) || [])] };
+			}
+			expect(command).to.equal('storeState');
+			for (const { id, state } of payload) {
+				if (!stored.has(id)) stored.set(id, []);
+				expect(stored.get(id).some(point => point.ts === state.ts)).to.equal(false);
+				stored.get(id).push(state);
+				if (loseReply) {
+					loseReply = false;
+					throw new Error('Timeout exceeded');
+				}
+			}
+			return { success: true };
+		};
+
+		await a.onReady();
+		expect(registrations).to.be.empty;
+		expect(timers[0].delay).to.equal(5000);
+		await timers[0].callback();
+		for (const source of ['octopus', 'inexogy']) {
+			expect(calls.filter(call => call.command === source + 'Day')).to.have.length(1);
+		}
+		const pending = Object.keys(states).filter(id => id.endsWith('.pendingIntervalRepair'));
+		expect(pending).to.have.length(2);
+		expect(states['info.sync.running'].val).to.equal(false);
+		expect(timers).to.have.length(2);
+
+		online = true;
+		await timers[1].callback();
+		for (const id of pending) {
+			if (states[id].val) {
+				const job = JSON.parse(states[id].val);
+				states[id].val = JSON.stringify({ ...job, retryAt: 0 });
+			}
+		}
+		await timers[2].callback();
+		expect(stored.get(a.namespace + '.octopus.info.15MinConsumption').map(p => p.val)).to.deep.equal([0, 2]);
+		expect(stored.get(a.namespace + '.inexogy.info.15MinConsumption')).to.have.length(1);
+		expect(pending.every(id => states[id].val === null)).to.equal(true);
+		expect(registrations).to.have.length(4);
+		for (const source of ['octopus', 'inexogy']) {
+			expect(calls.filter(call => call.command === source + 'Day')).to.have.length(1);
+		}
+	});
+
+	it('restores all quarter hours on both Berlin clock-change days at their original timestamps', async () => {
+		const { repairIntervals } = require('./lib/interval-repair');
+		for (const [date, count] of [['2026-03-29', 92], ['2026-10-25', 100]]) {
+			const { start, end } = adapter.getBerlinDay(new Date(date + 'T12:00:00Z'));
+			for (const source of ['octopus', 'inexogy']) {
+				const offset = source === 'inexogy' ? 1 : 0;
+				const points = Array.from({ length: count }, (_, i) => ({ ts: +start + (i + offset) * 900000, val: i }));
+				const stored = [];
+				const send = async (command, payload) => {
+					if (command === 'getHistory') {
+						return { result: stored.filter(p => p.ts > payload.options.start && p.ts < payload.options.end) };
+					}
+					expect(command).to.equal('storeState');
+					stored.push(...payload.map(({ state }) => ({ ts: state.ts, val: state.val })));
+					return { success: true };
+				};
+				await repairIntervals(send, source, +start, +end, points, source);
+				await repairIntervals(send, source, +start, +end, points, source);
+				expect(stored).to.deep.equal(points);
+			}
+		}
+	});
+
 	it('handles unload during the first diagnostic write without logging or scheduling another sync', async () => {
 		const { a, errors } = fixture(true, false);
 		const timers = [];
@@ -312,23 +403,30 @@ describe('Independent provider operation', () => {
 	});
 
 	it('keeps missing historical costs null in states, aggregates, JSON and subsequent cached syncs', async () => {
-		const {a, states} = fixture(true, true);
-		const master = a.fetchOctopusMasterData;
-		a.fetchOctopusMasterData = async () => { await master(); a.masterData.agreements = []; };
-		a.fetchOctopus = async (start,end) => a.calculateHistoricalUsage([{node:{startAt:start.toISOString(),value:'2'}}],start,end);
-		await a.syncData();
-		const dailyCost = Object.keys(states).find(id => id.endsWith('.octopus.totalCost'));
-		expect(states[dailyCost].val).to.equal(null);
-		expect(states[dailyCost + 'Available'].val).to.equal(false);
-		expect(states['octopus.currentMonth.totalCost'].val).to.equal(null);
-		const json = JSON.parse(states['octopus.historyJson'].val)[0];
-		expect(json.total).to.equal(2);
-		expect(json.totalCost).to.equal(null);
-		expect(json.costStatus).to.equal('missing_historical_price');
-		// Force only Inexogy to be refreshed, so cached Octopus costs are rewritten.
-		states[Object.keys(states).find(id=>id.endsWith('.inexogy.dailyConsumption'))].val = 0;
-		await a.syncData();
-		expect(states[dailyCost].val).to.equal(null);
+		const { mock } = require('node:test');
+		// Yesterday must belong to the current month for the monthly cost assertion.
+		mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T12:00:00Z') });
+		try {
+			const {a, states} = fixture(true, true);
+			const master = a.fetchOctopusMasterData;
+			a.fetchOctopusMasterData = async () => { await master(); a.masterData.agreements = []; };
+			a.fetchOctopus = async (start,end) => a.calculateHistoricalUsage([{node:{startAt:start.toISOString(),value:'2'}}],start,end);
+			await a.syncData();
+			const dailyCost = Object.keys(states).find(id => id.endsWith('.octopus.totalCost'));
+			expect(states[dailyCost].val).to.equal(null);
+			expect(states[dailyCost + 'Available'].val).to.equal(false);
+			expect(states['octopus.currentMonth.totalCost'].val).to.equal(null);
+			const json = JSON.parse(states['octopus.historyJson'].val)[0];
+			expect(json.total).to.equal(2);
+			expect(json.totalCost).to.equal(null);
+			expect(json.costStatus).to.equal('missing_historical_price');
+			// Force only Inexogy to be refreshed, so cached Octopus costs are rewritten.
+			states[Object.keys(states).find(id=>id.endsWith('.inexogy.dailyConsumption'))].val = 0;
+			await a.syncData();
+			expect(states[dailyCost].val).to.equal(null);
+		} finally {
+			mock.timers.reset();
+		}
 	});
 
 	it('continues Inexogy when Octopus master data is unavailable', async () => {

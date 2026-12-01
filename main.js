@@ -5,7 +5,7 @@ const { agreementAt, grossPrice, tariffRates } = require('./lib/historical-price
 const apiPolicy = require('./lib/api-policy');
 const { intervalQuality } = require('./lib/data-quality');
 const gridFeesApi = require('./lib/grid-fees');
-const { exportDays } = require('./lib/daily-export');
+const { checked, exportDays } = require('./lib/daily-export');
 const { repairIntervals } = require('./lib/interval-repair');
 
 const AXIOS_TIMEOUT = 30000;
@@ -40,6 +40,7 @@ class EnergyCompare extends utils.Adapter {
 		this.octopusAuthToken = null;
 		this.inexogyMeterId = null;
 		this.syncObjectCache = new Map();
+		this.pendingHistoryRegistrations = new Set();
 		this.syncInProgress = false;
 		this.octopusRateLimited = false;
 		this.stopping = false;
@@ -353,14 +354,7 @@ class EnergyCompare extends utils.Adapter {
 					},
 					native: {},
 				});
-				try {
-					await this.sendToAsync(this.config.historyInstance, 'enableHistory', {
-						id: `${this.namespace}.${source}.info.15MinConsumption`,
-						options: { changesOnly: false, debounce: 0, retention: 0, changesRelayout: false },
-					});
-				} catch (e) {
-					this.log.debug(`Could not auto-enable history via sendTo: ${e.message}`);
-				}
+				this.pendingHistoryRegistrations.add(source);
 			}
 		}
 
@@ -2435,9 +2429,69 @@ class EnergyCompare extends utils.Adapter {
 		return result;
 	}
 
-	async repairOctopusHistory(base, start, end, intervals) {
+	sendHistory = (command, payload) =>
+		this.sendToAsync(this.config.historyInstance, command, payload, { timeout: 30000 });
+
+	async registerIntervalHistory() {
+		for (const source of this.pendingHistoryRegistrations) {
+			if (this.stopping) {
+				return;
+			}
+			try {
+				await checked(this.sendHistory, 'enableHistory', {
+					id: `${this.namespace}.${source}.info.15MinConsumption`,
+					options: { changesOnly: false, debounce: 0, retention: 0, changesRelayout: false },
+				});
+				this.pendingHistoryRegistrations.delete(source);
+			} catch (error) {
+				this.log.warn(
+					`Could not enable ${source} history in ${this.config.historyInstance}; retrying next sync: ${error.message}`,
+				);
+			}
+		}
+	}
+
+	async deferIntervalHistory(base, source, intervals, retryAt) {
+		await this.writeStateObject(
+			`${base}.${source}.pendingIntervalRepair`,
+			'Pending interval history export',
+			JSON.stringify({ target: this.config.historyInstance, intervals, retryAt }),
+			'json',
+			'string',
+		);
+	}
+
+	async retryPendingIntervalHistory(adapterObjects) {
+		if (!this.config.enableHistorySync || !this.config.historyInstance) {
+			return;
+		}
+		for (const id of Object.keys(adapterObjects)) {
+			if (this.stopping) {
+				return;
+			}
+			if (!id.endsWith('.pendingIntervalRepair')) {
+				continue;
+			}
+			const match = /^history\.(\d{4})\.(\d\d)\.(\d\d)\.(octopus|inexogy)\.pendingIntervalRepair$/.exec(
+				id.slice(this.namespace.length + 1),
+			);
+			if (!match) {
+				continue;
+			}
+			const [, year, month, day, source] = match;
+			if (
+				(source === 'octopus' ? this.hasOctopus : this.hasInexogy) &&
+				!this.pendingHistoryRegistrations.has(source)
+			) {
+				const { start, end } = this.getBerlinDay(new Date(`${year}-${month}-${day}T12:00:00Z`));
+				await this.repairIntervalHistory(`history.${year}.${month}.${day}`, source, start, end, null);
+			}
+		}
+	}
+
+	async repairIntervalHistory(base, source, start, end, intervals) {
 		const target = this.config.historyInstance;
-		const pendingId = `${base}.octopus.pendingIntervalRepair`;
+		const pendingId = `${base}.${source}.pendingIntervalRepair`;
 		if (!this.config.enableHistorySync || !target) {
 			return;
 		}
@@ -2450,28 +2504,29 @@ class EnergyCompare extends utils.Adapter {
 				return;
 			}
 			intervals = pending.intervals;
+		} else if (pending?.target === target) {
+			// A discrepancy recheck can return only part of a day that is still awaiting export.
+			const combined = new Map(pending.intervals.map(point => [point.ts, point]));
+			for (const point of intervals) {
+				combined.set(point.ts, point);
+			}
+			intervals = [...combined.values()];
+		}
+		if (this.pendingHistoryRegistrations.has(source)) {
+			await this.deferIntervalHistory(base, source, intervals, 0);
+			return;
 		}
 		try {
 			await repairIntervals(
-				(command, payload) => this.sendToAsync(target, command, payload),
-				`${this.namespace}.octopus.info.15MinConsumption`,
+				this.sendHistory,
+				`${this.namespace}.${source}.info.15MinConsumption`,
 				start.getTime(),
 				end.getTime(),
 				intervals,
+				source,
 			);
 		} catch (error) {
-			// The daily discrepancy can clear even if the DB is offline. Retry without another API call.
-			await this.writeStateObject(
-				pendingId,
-				'Pending Octopus Interval Repair',
-				JSON.stringify({
-					target,
-					intervals,
-					retryAt: Date.now() + DISCREPANCY_FIRST_RETRY_MS,
-				}),
-				'json',
-				'string',
-			);
+			await this.deferIntervalHistory(base, source, intervals, Date.now() + DISCREPANCY_FIRST_RETRY_MS);
 			this.log.warn(`Interval repair for ${base} in ${target} deferred: ${error.message}`);
 			return;
 		}
@@ -2595,7 +2650,8 @@ class EnergyCompare extends utils.Adapter {
 			await this.fetchInexogyMasterData();
 		}
 
-		let historyPayloads = [];
+		await this.registerIntervalHistory();
+		const historyBatches = [];
 		this.syncObjectCache.clear();
 		for (const [id, object] of Object.entries(adapterObjects)) {
 			this.syncObjectCache.set(id, object);
@@ -2603,6 +2659,7 @@ class EnergyCompare extends utils.Adapter {
 		this.syncInProgress = true;
 
 		try {
+			await this.retryPendingIntervalHistory(adapterObjects);
 			// Fetch recent days first so the active billing period is available even if the API limits a startup burst.
 			const syncDate = new Date();
 			let discrepancyRetried = false;
@@ -2616,12 +2673,6 @@ class EnergyCompare extends utils.Adapter {
 				const basePathYear = `history.${yearStr}`;
 				const basePathMonth = `${basePathYear}.${monthStr}`;
 				const basePathDay = `${basePathMonth}.${dayStr}`;
-				if (
-					this.hasOctopus &&
-					this.syncObjectCache.has(`${this.namespace}.${basePathDay}.octopus.pendingIntervalRepair`)
-				) {
-					await this.repairOctopusHistory(basePathDay, targetDate, endDate, null);
-				}
 
 				const checkOctopus = await this.getStateAsync(`${basePathDay}.octopus.dailyConsumption`);
 				if (checkOctopus?.val !== null && checkOctopus?.val !== undefined) {
@@ -2779,6 +2830,31 @@ class EnergyCompare extends utils.Adapter {
 								: await this.loadCachedDayData(basePathDay, 'inexogy', enwgActive);
 					}
 
+					if (this.config.enableHistorySync && this.config.historyInstance) {
+						for (const { source, data, shouldExport } of [
+							{ source: 'octopus', data: octopusData, shouldExport: syncDecision.exportOctopus },
+							{ source: 'inexogy', data: inexogyData, shouldExport: syncDecision.exportInexogy },
+						]) {
+							if (shouldExport && data?.rawIntervals?.length) {
+								const pendingId = `${this.namespace}.${basePathDay}.${source}.pendingIntervalRepair`;
+								if (
+									this.pendingHistoryRegistrations.has(source) ||
+									this.syncObjectCache.has(pendingId)
+								) {
+									await this.repairIntervalHistory(
+										basePathDay,
+										source,
+										targetDate,
+										endDate,
+										data.rawIntervals,
+									);
+								} else {
+									historyBatches.push({ base: basePathDay, source, intervals: data.rawIntervals });
+								}
+							}
+						}
+					}
+
 					if (octopusData) {
 						if (
 							retryDiscrepancy &&
@@ -2786,7 +2862,13 @@ class EnergyCompare extends utils.Adapter {
 							Array.isArray(octopusData.repairPoints) &&
 							octopusData.repairPoints.length
 						) {
-							await this.repairOctopusHistory(basePathDay, targetDate, endDate, octopusData.repairPoints);
+							await this.repairIntervalHistory(
+								basePathDay,
+								'octopus',
+								targetDate,
+								endDate,
+								octopusData.repairPoints,
+							);
 						}
 						if (enwgActive && (!hasOctopus || forceRecalculation || retryDiscrepancy)) {
 							await this.writeGridFeeSnapshot(`${basePathDay}.octopus`, targetDate);
@@ -2898,20 +2980,6 @@ class EnergyCompare extends utils.Adapter {
 									'number',
 									'€',
 								);
-							}
-						}
-
-						if (
-							syncDecision.exportOctopus &&
-							this.config.enableHistorySync &&
-							this.config.historyInstance &&
-							octopusData.rawIntervals
-						) {
-							for (const p of octopusData.rawIntervals) {
-								historyPayloads.push({
-									id: `${this.namespace}.octopus.info.15MinConsumption`,
-									state: { ts: p.ts, val: p.val, ack: true, q: 0 },
-								});
 							}
 						}
 					}
@@ -3053,19 +3121,6 @@ class EnergyCompare extends utils.Adapter {
 								);
 							}
 						}
-						if (
-							syncDecision.exportInexogy &&
-							this.config.enableHistorySync &&
-							this.config.historyInstance &&
-							inexogyData.rawIntervals
-						) {
-							for (const p of inexogyData.rawIntervals) {
-								historyPayloads.push({
-									id: `${this.namespace}.inexogy.info.15MinConsumption`,
-									state: { ts: p.ts, val: p.val, ack: true, q: 0 },
-								});
-							}
-						}
 					}
 					if (octopusData && 'pricingVersion' in octopusData) {
 						await this.writeStateObject(
@@ -3124,13 +3179,22 @@ class EnergyCompare extends utils.Adapter {
 				}
 			}
 
-			if (historyPayloads.length > 0) {
+			if (historyBatches.length > 0) {
+				const historyPayloads = historyBatches.flatMap(({ source, intervals }) =>
+					intervals.map(({ ts, val }) => ({
+						id: `${this.namespace}.${source}.info.15MinConsumption`,
+						state: { ts, val, ack: true, q: 0 },
+					})),
+				);
 				this.log.info(
 					`Pushing ${historyPayloads.length} interval data points directly to ${this.config.historyInstance}...`,
 				);
 				try {
-					await this.sendToAsync(this.config.historyInstance, 'storeState', historyPayloads);
+					await checked(this.sendHistory, 'storeState', historyPayloads);
 				} catch (e) {
+					for (const { base, source, intervals } of historyBatches) {
+						await this.deferIntervalHistory(base, source, intervals, 0);
+					}
 					this.log.error(`Failed to push history data to ${this.config.historyInstance}: ${e.message}`);
 				}
 			}
