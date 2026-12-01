@@ -102,6 +102,7 @@ The latest grid-fee lookup is inspectable under `info.api.gridFees`: `rawRespons
 
 ## Changelog
 ### **WORK IN PROGRESS**
+* (tipp88) Update `@iobroker/testing` to 6.3.4 so integration tests create the database configuration on a fresh js-controller 8 installation.
 * (tipp88) Keep Octopus and Inexogy synchronization running when the history adapter starts later. Retry registration and export missing intervals after it becomes available.
 
 ### 1.3.0 (2026-11-23)
