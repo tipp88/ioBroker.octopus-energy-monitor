@@ -169,7 +169,7 @@ The latest grid-fee lookup is inspectable under `info.api.gridFees`: `rawRespons
 ## License
 MIT License
 
-Copyright (c) 2026 tipp88
+Copyright (c) 2026-2027 tipp88
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
